@@ -26,7 +26,7 @@ IP 현황 조회부터 번호 선택, 본인 명의 등록, Windows 연결 안�
 | IP 추천 | 지정 범위에서 등록부에 없는 번호를 제안하고 선택 즉시 본인 명의로 저장 |
 | 범위 밖 확인 | 할당 범위 밖의 주소는 확인 후 처리하며, 다른 서브넷의 주소는 거부 |
 | Windows 연결 안내 | IPv4 입력값의 복사용 코드 박스와 요청 시 사진 안내 제공 |
-| 원격 전원 켜기 | `/wakeonlan`의 드롭다운에서 설정된 PC를 선택하여 깨우기 요청 전송 |
+| 원격 전원 켜기 | `/wolsearch`로 ARP 장비 검색·등록, `/wakeonlan`으로 소유자·장비를 보고 깨우기 요청 전송 |
 | 현재 IP 감지 | 일회용 링크를 통한 브라우저 확인과 IP 등록 |
 | 관리자 기능 | 다른 사용자의 IP 해제와 등록 정보 수정 지원 |
 
@@ -80,6 +80,7 @@ docker compose logs -f labip-bot
 | `/recommend` | 미등록 IP 추천과 선택 등록 | `/recommend` |
 | `/howtoconnect [ip]` | Windows 유선 인터넷 설정 안내 | `/howtoconnect ip:100` |
 | `/wakeonlan` | 드롭다운에서 켤 PC 선택 | `/wakeonlan` |
+| `/wolsearch` | 켜진 장비의 IP와 MAC을 ARP로 확인하고 WoL 목록에 저장 | `/wolsearch` |
 | `/register [ip] [device] [person]` | 직접 등록 또는 자동 감지 링크 발급 | `/register ip:100 device:노트북 person:홍길동` |
 | `/change <ip> [device] [person]` | 등록된 기기·이름 수정 | `/change ip:100 device:데스크탑` |
 | `/release <ip 또는 이름>` | IP 또는 이름으로 등록 해제 | `/release ip:100` |
@@ -137,15 +138,17 @@ flowchart LR
 
 ### 원격 전원 켜기
 
-`/wakeonlan`을 실행하면 본인에게만 PC 선택 드롭다운을 표시한다. PC를 선택해야 깨우기 요청을 전송한다. 기존 서버·채널·역할 제한을 적용하고, 선택 시 권한과 대상 설정을 다시 확인한다. 다른 명령어와 IP 등록 데이터는 변경하지 않는다.
+`/wolsearch`는 `IP_PREFIX`의 `/24`에서 Linux가 ARP로 확인한 IP–MAC을 저장한다. 검색은 보통 8초 정도 걸리며, 봇 전체에서 30초 간격으로 실행할 수 있다. 검색 당시 응답하지 않은 장비의 기존 기록은 유지된다. 결과는 IP 등록 파일 옆의 `ip-state.wol.json`에 저장된다(기본 경로 기준).
 
-서버의 `WOL_TARGETS`에 최대 25대의 IP·유선 MAC 주소·기기 이름을 JSON 배열로 설정한다. IP는 마지막 옥텟 또는 전체 주소를 사용한다. 공란이면 대상 선택을 제공하지 않는다.
+`/wakeonlan`에서는 서버·채널·역할 제한을 통과한 랩실 인원이 목록에 있는 장비를 모두 선택할 수 있다. 선택창은 실행한 사람에게만 보이며, 선택할 때 권한과 대상 정보를 다시 확인한다. 표시 이름은 같은 IP의 등록부에서 사람 이름과 장비 이름을 읽는다. 등록 정보가 없는 장비는 IP와 함께 미등록 장비로 표시한다. 한 페이지에 최대 25대를 표시한다.
+
+`WOL_TARGETS`에는 전원이 꺼져 검색할 수 없는 장비 등을 최대 25대까지 수동으로 추가할 수 있다. IP는 마지막 옥텟 또는 전체 주소를 사용한다. 수동 설정은 같은 IP 또는 MAC의 검색 결과보다 우선한다.
 
 ```dotenv
 WOL_TARGETS=[{"ip":"223","mac":"02:00:00:00:00:01","name":"테스트 PC"}]
 ```
 
-위 MAC은 형식 예시이므로 실제 유선 MAC으로 변경한다. 봇은 대상과 같은 유선 서브넷에서 실행하며, PC의 BIOS/UEFI와 운영체제에서 Wake-on-LAN을 활성화한다. 대상 서브넷의 브로드캐스트 주소로 UDP 9번 포트에 Magic Packet을 3회 전송한다. 같은 PC에 대한 요청은 전체 사용자와 선택창에서 30초간 제한한다.
+위 MAC은 형식 예시이므로 실제 유선 MAC으로 변경한다. 봇은 대상과 같은 유선 서브넷에서 실행하며, 컨테이너 없이 직접 실행할 때는 Linux의 `iproute2`가 필요하다. ARP 검색은 IP와 MAC을 확인하며, 대상의 WoL 지원 여부는 PC의 BIOS/UEFI와 운영체제 설정에 따라 달라진다. 대상 서브넷의 브로드캐스트 주소로 UDP 9번 포트에 Magic Packet을 3회 전송한다. 같은 PC에 대한 요청은 전체 사용자와 선택창에서 30초간 제한한다.
 
 봇의 성공 응답은 전송 성공을 뜻하며 실제 부팅 완료를 뜻하지 않는다. PC 종료나 재부팅 명령은 실행하지 않는다. Windows 전원 상태별 지원 조건은 [Microsoft 안내](https://learn.microsoft.com/en-us/troubleshoot/windows-client/deployment/wake-on-lan-feature)를 참조한다.
 
@@ -207,7 +210,8 @@ python -m unittest discover -s tests -v
 | [`app/bot.py`](app/bot.py) | 슬래시 명령어와 권한 처리 |
 | [`app/formatter.py`](app/formatter.py) | 현황 출력과 모바일 전환 |
 | [`app/connect.py`](app/connect.py) | Windows 설정값과 사진 안내 |
-| [`app/wakeonlan.py`](app/wakeonlan.py) | 원격 전원 켜기 드롭다운과 Magic Packet 전송 |
+| [`app/wakeonlan.py`](app/wakeonlan.py) | WoL 목록 저장·표시와 Magic Packet 전송 |
+| [`app/wol_discovery.py`](app/wol_discovery.py) | Linux ARP 이웃 검색 |
 | [`app/recommend.py`](app/recommend.py) | 미등록 IP 조회와 선택 등록 |
 | [`app/range_confirmation.py`](app/range_confirmation.py) | 범위 밖 확인 |
 | [`app/webserver.py`](app/webserver.py) | 자동 등록 웹 요청 |

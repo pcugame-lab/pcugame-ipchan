@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import socket
 import time
+from dataclasses import replace
+from pathlib import Path
 
 import discord
 
-from app.config import WakeTarget
+from app.config import Config, WakeTarget
+from app.data import IPRegistry, _atomic_write
 from app.security import check_all_permissions
+from app.wol_discovery import discover_neighbors, valid_neighbor_mac
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +40,73 @@ class WakeCooldown(Exception):
 
 
 class WakeService:
-    def __init__(self):
+    def __init__(self, state_file: Path | None = None):
         self.sent_at: dict[str, float] = {}
+        self.state_file = state_file
+        self.neighbors: dict[str, str] = {}
+        self.last_search: float | None = None
+        self.searching = False
+        if state_file is not None:
+            try:
+                data = json.loads(state_file.read_text(encoding='utf-8'))
+                self.neighbors = {
+                    str(ipaddress.IPv4Address(ip)): mac for ip, mac in data.items()
+                    if isinstance(mac, str) and valid_neighbor_mac(mac)
+                }
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, AttributeError):
+                logger.exception('WoL 검색 기록을 읽지 못했습니다.')
+
+    async def search(self, prefix: str) -> tuple[int, int]:
+        now = time.monotonic()
+        if self.searching or (self.last_search is not None and now - self.last_search < 30):
+            raise WakeCooldown('WoL 검색은 30초 간격으로 실행할 수 있습니다.')
+        self.last_search = now
+        self.searching = True
+        try:
+            found = await asyncio.to_thread(discover_neighbors, prefix)
+            if not found:
+                return 0, 0
+
+            # A device seen at a new IP should not also appear at its former address.
+            found_macs = set(found.values())
+            updated = {
+                ip: mac for ip, mac in self.neighbors.items()
+                if mac not in found_macs or ip in found
+            }
+            updated.update(found)
+            changed = sum(self.neighbors.get(ip) != mac for ip, mac in found.items())
+            if updated != self.neighbors:
+                if self.state_file is not None:
+                    _atomic_write(self.state_file, updated)
+                self.neighbors = updated
+            return len(found), changed
+        finally:
+            self.searching = False
+
+    def targets(self, config: Config, registry: IPRegistry) -> tuple[WakeTarget, ...]:
+        network = ipaddress.IPv4Network(f'{config.ip_prefix}.0/24')
+        targets = {target.ip: target for target in config.wol_targets}
+        manual_ips = set(targets)
+        manual_macs = {target.mac for target in targets.values()}
+        for ip, mac in self.neighbors.items():
+            address = ipaddress.IPv4Address(ip)
+            if (
+                address in network and address not in (network.network_address, network.broadcast_address)
+                and ip not in targets and mac not in manual_macs
+            ):
+                targets[ip] = WakeTarget(ip, mac, '미등록 장비')
+
+        for user, entry in registry.get_all_entries():
+            target = targets.get(entry.address)
+            if target is not None:
+                person = entry.person_name or user.display_name or user.username or '이름 미등록'
+                device = entry.device_label or (
+                    target.name if target.ip in manual_ips else '장비명 미등록'
+                )
+                targets[target.ip] = replace(target, name=f'{person} · {device}')
+        return tuple(sorted(targets.values(), key=lambda target: ipaddress.IPv4Address(target.ip)))
 
     async def wake(self, target: WakeTarget, prefix: str) -> None:
         now = time.monotonic()
@@ -55,9 +125,10 @@ class WakeService:
 class WakeSelect(discord.ui.Select):
     def __init__(self, targets: tuple[WakeTarget, ...]):
         super().__init__(
+            row=0,
             placeholder='켤 PC를 선택하세요',
             options=[discord.SelectOption(
-                label=f'{target.ip.rsplit(".", 1)[-1]} · {target.name}',
+                label=f'{target.ip.rsplit(".", 1)[-1]} · {" ".join(target.name.split())}'[:100],
                 value=target.ip, description=target.ip,
             ) for target in targets],
         )
@@ -68,15 +139,54 @@ class WakeSelect(discord.ui.Select):
 
 
 class WakeView(discord.ui.View):
+    PAGE_SIZE = 25
+
     def __init__(self, bot, owner_id: int):
         super().__init__(timeout=300)
         self.bot = bot
         self.owner_id = owner_id
-        self.add_item(WakeSelect(bot.config.wol_targets))
+        self.targets = self.bot.wake_service.targets(self.bot.config, self.bot.registry)
+        self.page = 0
+        self.last_page = max(0, (len(self.targets) - 1) // self.PAGE_SIZE)
+        if not self.last_page:
+            self.remove_item(self.previous_page)
+            self.remove_item(self.next_page)
+        if self.targets:
+            self.select = WakeSelect(self.targets[:self.PAGE_SIZE])
+            self.add_item(self.select)
+        self.previous_page.disabled = True
+
+    def embed(self) -> discord.Embed:
+        embed = discord.Embed(title='💡 PC 켜기', description='켤 PC를 선택하세요.', color=discord.Color.blue())
+        if self.last_page:
+            embed.set_footer(text=f'{self.page + 1} / {self.last_page + 1} 페이지')
+        return embed
+
+    async def change_page(self, interaction: discord.Interaction, offset: int) -> None:
+        self.page = max(0, min(self.page + offset, self.last_page))
+        start = self.page * self.PAGE_SIZE
+        self.remove_item(self.select)
+        self.select = WakeSelect(self.targets[start:start + self.PAGE_SIZE])
+        self.add_item(self.select)
+        self.previous_page.disabled = self.page == 0
+        self.next_page.disabled = self.page == self.last_page
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label='이전', style=discord.ButtonStyle.secondary, row=1)
+    async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.change_page(interaction, -1)
+
+    @discord.ui.button(label='다음', style=discord.ButtonStyle.secondary, row=1)
+    async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.change_page(interaction, 1)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message('본인이 실행한 명령에서 PC를 선택해 주세요.', ephemeral=True)
+            return False
+        error, _ = check_all_permissions(interaction, self.bot.config.guilds)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True)
             return False
         return True
 
@@ -86,7 +196,7 @@ class WakeView(discord.ui.View):
             await interaction.response.send_message(
                 error or '본인이 실행한 명령에서 PC를 선택해 주세요.', ephemeral=True)
             return
-        current = {target.ip: target for target in self.bot.config.wol_targets}
+        current = {target.ip: target for target in self.bot.wake_service.targets(self.bot.config, self.bot.registry)}
         target = current.get(address)
         if target is None or offered.get(address) != target:
             await interaction.response.send_message('대상 PC 설정이 바뀌었습니다. `/wakeonlan`을 다시 실행하세요.', ephemeral=True)

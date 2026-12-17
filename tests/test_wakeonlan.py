@@ -4,6 +4,7 @@ import os
 import socket
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import test_connect
@@ -159,3 +160,55 @@ class WakeCommandTests(unittest.IsolatedAsyncioTestCase):
             await view.wake(self.i, TARGET.ip, {TARGET.ip: TARGET})
             self.assertIn(expected, self.i.followup.send.call_args.args[0])
         view.stop()
+
+    async def test_wolsearch_persists_and_members_can_wake_someone_elses_pc(self):
+        state_file = Path(self.tmp.name) / 'state.wol.json'
+        self.bot.wake_service.state_file = state_file
+        self.bot.config = replace(self.bot.config, wol_targets=())
+        self.registry.register(222, 'owner', 'Owner', TARGET.ip, '작업 PC', '홍길동')
+        self.assertIsNotNone(self.bot.tree.get_command('wolsearch', guild=type('Guild', (), {'id': 1})()))
+        with patch('app.wakeonlan.discover_neighbors', return_value={TARGET.ip: TARGET.mac}) as discover:
+            self.i.channel_id = 99
+            await self.bot._handle_wolsearch(self.i)
+            discover.assert_not_called()
+            self.i.channel_id = 2
+            await self.bot._handle_wolsearch(self.i)
+            discover.assert_called_once_with('203.250.133')
+            await self.bot._handle_wolsearch(self.i)
+            discover.assert_called_once()
+            self.assertIn('30초', self.i.followup.send.call_args.args[0])
+
+        self.bot.wake_service = WakeService(state_file)
+        self.bot.wake_service.wake = AsyncMock()
+        await self.bot._handle_wakeonlan(self.i)
+        view = self.i.followup.send.call_args.kwargs['view']
+        self.addCleanup(view.stop)
+        self.assertIn('홍길동 · 작업 PC', view.select.options[0].label)
+        await view.wake(self.i, TARGET.ip, view.select.offered)
+        self.bot.wake_service.wake.assert_awaited_once_with(
+            replace(TARGET, name='홍길동 · 작업 PC'), '203.250.133',
+        )
+        self.assertEqual(self.registry.find_ip_owner(TARGET.ip).user_id, 222)
+
+    async def test_discovered_targets_paginate_and_manual_targets_take_priority(self):
+        self.bot.wake_service.neighbors = {
+            f'203.250.133.{n}': f'02:00:00:00:00:{n:02x}' for n in range(10, 36)
+        }
+        self.bot.wake_service.neighbors[TARGET.ip] = '02:00:00:00:01:00'
+        view = WakeView(self.bot, self.i.user.id)
+        self.addCleanup(view.stop)
+        self.assertEqual(len(view.select.options), 25)
+        self.i.response.edit_message = AsyncMock()
+        await view.next_page.callback(self.i)
+        self.assertEqual([option.value for option in view.select.options], ['203.250.133.35', TARGET.ip])
+        self.assertEqual(view.select.offered[TARGET.ip], TARGET)
+        self.assertTrue(view.next_page.disabled)
+
+    async def test_search_updates_moved_binding_and_keeps_offline_devices(self):
+        service = WakeService(Path(self.tmp.name) / 'state.wol.json')
+        offline = {'203.250.133.224': '02:00:00:00:00:01'}
+        service.neighbors = {TARGET.ip: TARGET.mac, **offline}
+        found = {'203.250.133.225': TARGET.mac}
+        with patch('app.wakeonlan.discover_neighbors', return_value=found):
+            self.assertEqual(await service.search('203.250.133'), (1, 1))
+        self.assertEqual(WakeService(service.state_file).neighbors, {**offline, **found})

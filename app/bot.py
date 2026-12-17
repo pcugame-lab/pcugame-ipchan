@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Optional
 
 import discord
@@ -13,7 +14,8 @@ from app.security import check_all_permissions
 from app.recommend import RecommendView
 from app.range_confirmation import RangeConfirmationView, outside_range, warning_text
 from app.tokens import TokenStore
-from app.wakeonlan import WakeService, WakeView
+from app.wakeonlan import WakeCooldown, WakeService, WakeView
+from app.wol_discovery import DiscoveryUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +89,8 @@ class LabIPBot(discord.Client):
         self.registry = registry
         self.token_store = token_store
         self.tree = app_commands.CommandTree(self)
-        self.wake_service = WakeService()
+        state_file = Path(config.ip_state_file)
+        self.wake_service = WakeService(state_file.with_name(f'{state_file.stem}.wol.json'))
 
         self._register_commands()
 
@@ -168,6 +171,10 @@ class LabIPBot(discord.Client):
             @self.tree.command(name="wakeonlan", description="켤 PC를 선택해 원격으로 켜기 요청을 보냅니다.", guild=guild_obj)
             async def cmd_wakeonlan(interaction: discord.Interaction) -> None:
                 await self._handle_wakeonlan(interaction)
+
+            @self.tree.command(name="wolsearch", description="랩실 서브넷에서 ARP로 장비를 찾아 WoL 목록에 등록합니다.", guild=guild_obj)
+            async def cmd_wolsearch(interaction: discord.Interaction) -> None:
+                await self._handle_wolsearch(interaction)
 
             @self.tree.command(
                 name="help",
@@ -505,11 +512,37 @@ class LabIPBot(discord.Client):
         if error:
             await interaction.followup.send(f'❌ {error}', ephemeral=True)
             return
-        if not self.config.wol_targets:
-            await interaction.followup.send('켤 PC가 설정되지 않았습니다. 관리자에게 문의하세요.', ephemeral=True)
+        view = WakeView(self, interaction.user.id)
+        if not view.targets:
+            view.stop()
+            await interaction.followup.send('켤 PC가 없습니다. PC를 켠 상태에서 `/wolsearch`로 찾아보세요.', ephemeral=True)
             return
-        embed = discord.Embed(title='💡 PC 켜기', description='켤 PC를 선택하세요.', color=discord.Color.blue())
-        await interaction.followup.send(embed=embed, view=WakeView(self, interaction.user.id), ephemeral=True)
+        await interaction.followup.send(embed=view.embed(), view=view, ephemeral=True)
+
+    async def _handle_wolsearch(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        error, _ = check_all_permissions(interaction, self.config.guilds)
+        if error:
+            await interaction.followup.send(f'❌ {error}', ephemeral=True)
+            return
+        try:
+            found, changed = await self.wake_service.search(self.config.ip_prefix)
+        except WakeCooldown as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+        except DiscoveryUnavailable as exc:
+            await interaction.followup.send(f'❌ {exc}', ephemeral=True)
+            return
+        except Exception:
+            logger.exception('WoL 검색 실패: actor_id=%s', interaction.user.id)
+            await interaction.followup.send('❌ WoL 검색 결과를 처리하지 못했습니다.', ephemeral=True)
+            return
+        logger.info('WoL 검색 완료: actor_id=%s found=%s changed=%s', interaction.user.id, found, changed)
+        await interaction.followup.send(
+            f'ARP로 {found}대를 확인했고, IP–MAC 정보 {changed}건을 새로 저장하거나 갱신했습니다. '
+            '`/wakeonlan`에서 목록을 볼 수 있습니다.',
+            ephemeral=True,
+        )
 
     async def _handle_help(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
