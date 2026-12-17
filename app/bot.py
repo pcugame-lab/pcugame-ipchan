@@ -525,8 +525,15 @@ class LabIPBot(discord.Client):
         if error:
             await interaction.followup.send(f'❌ {error}', ephemeral=True)
             return
+        bounds = self.config.ip_last_octet_range
+        if bounds is None:
+            await interaction.followup.send(
+                '랩실 IP 범위(`IP_LAST_OCTET_RANGE`)를 설정해야 ARP 검색을 실행할 수 있습니다.',
+                ephemeral=True,
+            )
+            return
         try:
-            found, changed = await self.wake_service.search(self.config.ip_prefix)
+            found, changed = await self.wake_service.search(self.config.ip_prefix, bounds)
         except WakeCooldown as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
             return
@@ -539,7 +546,8 @@ class LabIPBot(discord.Client):
             return
         logger.info('WoL 검색 완료: actor_id=%s found=%s changed=%s', interaction.user.id, found, changed)
         await interaction.followup.send(
-            f'ARP로 {found}대를 확인했고, IP–MAC 정보 {changed}건을 새로 저장하거나 갱신했습니다. '
+            f'`{self.config.ip_prefix}.{bounds[0]}~{bounds[1]}` 범위에서 ARP로 {found}대를 확인했고, '
+            f'IP–MAC 정보 {changed}건을 새로 저장하거나 갱신했습니다. '
             '`/wakeonlan`에서 목록을 볼 수 있습니다.',
             ephemeral=True,
         )

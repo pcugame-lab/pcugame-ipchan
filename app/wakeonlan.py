@@ -13,6 +13,7 @@ import discord
 
 from app.config import Config, WakeTarget
 from app.data import IPRegistry, _atomic_write
+from app.range_confirmation import outside_range
 from app.security import check_all_permissions
 from app.wol_discovery import discover_neighbors, valid_neighbor_mac
 
@@ -58,14 +59,14 @@ class WakeService:
             except (OSError, ValueError, AttributeError):
                 logger.exception('WoL 검색 기록을 읽지 못했습니다.')
 
-    async def search(self, prefix: str) -> tuple[int, int]:
+    async def search(self, prefix: str, bounds: tuple[int, int]) -> tuple[int, int]:
         now = time.monotonic()
         if self.searching or (self.last_search is not None and now - self.last_search < 30):
             raise WakeCooldown('WoL 검색은 30초 간격으로 실행할 수 있습니다.')
         self.last_search = now
         self.searching = True
         try:
-            found = await asyncio.to_thread(discover_neighbors, prefix)
+            found = await asyncio.to_thread(discover_neighbors, prefix, bounds)
             if not found:
                 return 0, 0
 
@@ -90,13 +91,14 @@ class WakeService:
         targets = {target.ip: target for target in config.wol_targets}
         manual_ips = set(targets)
         manual_macs = {target.mac for target in targets.values()}
-        for ip, mac in self.neighbors.items():
-            address = ipaddress.IPv4Address(ip)
-            if (
-                address in network and address not in (network.network_address, network.broadcast_address)
-                and ip not in targets and mac not in manual_macs
-            ):
-                targets[ip] = WakeTarget(ip, mac, '미등록 장비')
+        bounds = config.ip_last_octet_range
+        if bounds is not None:
+            for ip, mac in self.neighbors.items():
+                if (
+                    ipaddress.IPv4Address(ip) in network and not outside_range(ip, bounds)
+                    and ip not in targets and mac not in manual_macs
+                ):
+                    targets[ip] = WakeTarget(ip, mac, '미등록 장비')
 
         for user, entry in registry.get_all_entries():
             target = targets.get(entry.address)

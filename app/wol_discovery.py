@@ -30,8 +30,11 @@ def valid_neighbor_mac(mac: str) -> bool:
     )
 
 
-def discover_neighbors(prefix: str) -> dict[str, str]:
+def discover_neighbors(prefix: str, bounds: tuple[int, int]) -> dict[str, str]:
     network = ipaddress.IPv4Network(f'{prefix}.0/24')
+    start, end = bounds
+    if not 1 <= start <= end <= 254:
+        raise DiscoveryUnavailable('유효한 랩실 IP 검색 범위가 필요합니다.')
     interfaces: dict[str, str] = {}
     local_addresses = set()
     for interface in _ip_json('address', 'show', 'up'):
@@ -50,13 +53,17 @@ def discover_neighbors(prefix: str) -> dict[str, str]:
         route['gateway'] for route in _ip_json('route', 'show', 'dev', device)
         if 'gateway' in route
     }
-    candidates = {str(address) for address in network.hosts()} - local_addresses - gateways
+    excluded = local_addresses | gateways
+    candidates = [str(network[octet]) for octet in range(start, end + 1)]
+    candidates = [address for address in candidates if address not in excluded]
+    if not candidates:
+        return {}
 
     # Sending to on-link addresses asks the kernel to resolve each IPv4 neighbor via ARP.
     probed = set()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind((source, 0))
-        for address in sorted(candidates, key=ipaddress.IPv4Address):
+        for address in candidates:
             try:
                 probe.sendto(b'', socket.MSG_DONTROUTE, (address, 65535))
             except OSError:

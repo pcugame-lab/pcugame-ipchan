@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import test_connect
 from app.config import WakeTarget, _load_wol_targets
 from app.wakeonlan import WakeCooldown, WakeSelect, WakeService, WakeView, send_magic_packet
+from app.wol_discovery import discover_neighbors
 
 
 TARGET = WakeTarget('203.250.133.223', '58:11:22:46:4c:e9', '테스트 PC')
@@ -62,6 +63,30 @@ class PacketTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 send_magic_packet(replace(TARGET, ip='192.168.1.223'), '203.250.133')
             factory.assert_not_called()
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_probes_only_configured_range_and_ignores_cached_neighbors_outside_it(self):
+        interface = {
+            'ifname': 'eth0', 'flags': ['BROADCAST'],
+            'addr_info': [{'local': '203.250.133.221', 'prefixlen': 24}],
+        }
+        neighbors = [
+            {'dst': f'203.250.133.{n}', 'lladdr': TARGET.mac, 'state': ['REACHABLE']}
+            for n in (219, 220, 221, 222, 223, 224)
+        ]
+        with (
+            patch('app.wol_discovery._ip_json', side_effect=[
+                [interface], [{'gateway': '203.250.133.222'}], neighbors,
+            ]),
+            patch('app.wol_discovery.socket.socket') as factory,
+            patch('app.wol_discovery.time.sleep'),
+        ):
+            found = discover_neighbors('203.250.133', (220, 223))
+        expected = {f'203.250.133.{n}': TARGET.mac for n in (220, 223)}
+        sent = factory.return_value.__enter__.return_value.sendto.call_args_list
+        self.assertEqual([call.args[-1][0] for call in sent], list(expected))
+        self.assertEqual(found, expected)
 
 
 class WakeServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -173,7 +198,11 @@ class WakeCommandTests(unittest.IsolatedAsyncioTestCase):
             discover.assert_not_called()
             self.i.channel_id = 2
             await self.bot._handle_wolsearch(self.i)
-            discover.assert_called_once_with('203.250.133')
+            discover.assert_not_called()
+            self.assertIn('IP_LAST_OCTET_RANGE', self.i.followup.send.call_args.args[0])
+            self.bot.config = replace(self.bot.config, ip_last_octet_range=(221, 254))
+            await self.bot._handle_wolsearch(self.i)
+            discover.assert_called_once_with('203.250.133', (221, 254))
             await self.bot._handle_wolsearch(self.i)
             discover.assert_called_once()
             self.assertIn('30초', self.i.followup.send.call_args.args[0])
@@ -191,8 +220,9 @@ class WakeCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.find_ip_owner(TARGET.ip).user_id, 222)
 
     async def test_discovered_targets_paginate_and_manual_targets_take_priority(self):
+        self.bot.config = replace(self.bot.config, ip_last_octet_range=(10, 35))
         self.bot.wake_service.neighbors = {
-            f'203.250.133.{n}': f'02:00:00:00:00:{n:02x}' for n in range(10, 36)
+            f'203.250.133.{n}': f'02:00:00:00:00:{n:02x}' for n in range(9, 37)
         }
         self.bot.wake_service.neighbors[TARGET.ip] = '02:00:00:00:01:00'
         view = WakeView(self.bot, self.i.user.id)
@@ -210,5 +240,5 @@ class WakeCommandTests(unittest.IsolatedAsyncioTestCase):
         service.neighbors = {TARGET.ip: TARGET.mac, **offline}
         found = {'203.250.133.225': TARGET.mac}
         with patch('app.wakeonlan.discover_neighbors', return_value=found):
-            self.assertEqual(await service.search('203.250.133'), (1, 1))
+            self.assertEqual(await service.search('203.250.133', (221, 254)), (1, 1))
         self.assertEqual(WakeService(service.state_file).neighbors, {**offline, **found})
