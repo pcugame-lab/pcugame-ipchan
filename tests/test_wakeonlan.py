@@ -205,7 +205,7 @@ class WakeCommandTests(unittest.IsolatedAsyncioTestCase):
             discover.assert_called_once_with('203.250.133', (221, 254))
             await self.bot._handle_wolsearch(self.i)
             discover.assert_called_once()
-            self.assertIn('30초', self.i.followup.send.call_args.args[0])
+            self.assertIn('10초', self.i.followup.send.call_args.args[0])
 
         self.bot.wake_service = WakeService(state_file)
         self.bot.wake_service.wake = AsyncMock()

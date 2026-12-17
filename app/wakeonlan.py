@@ -18,6 +18,7 @@ from app.security import check_all_permissions
 from app.wol_discovery import discover_neighbors, valid_neighbor_mac
 
 logger = logging.getLogger(__name__)
+SEARCH_COOLDOWN_SECONDS = 10
 
 
 def send_magic_packet(target: WakeTarget, prefix: str) -> None:
@@ -61,8 +62,10 @@ class WakeService:
 
     async def search(self, prefix: str, bounds: tuple[int, int]) -> tuple[int, int]:
         now = time.monotonic()
-        if self.searching or (self.last_search is not None and now - self.last_search < 30):
-            raise WakeCooldown('WoL 검색은 30초 간격으로 실행할 수 있습니다.')
+        if self.searching or (
+            self.last_search is not None and now - self.last_search < SEARCH_COOLDOWN_SECONDS
+        ):
+            raise WakeCooldown(f'WoL 검색은 {SEARCH_COOLDOWN_SECONDS}초 간격으로 실행할 수 있습니다.')
         self.last_search = now
         self.searching = True
         try:
